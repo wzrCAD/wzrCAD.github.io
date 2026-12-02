@@ -37,7 +37,7 @@ header .sub{font-size:12px;opacity:.75;margin-left:auto;font-variant-numeric:tab
 .item .go{margin-left:auto;color:#b9c4d0;font-size:20px}
 .c-single{background:#2f7fe0}.c-multi{background:#e0762f}.c-judge{background:#38a169}
 .c-case{background:#805ad5}.c-wrong{background:#e04f4f}.c-all{background:#0f2a4a}
-.c-shuffle{background:#0f9b8e}
+.c-shuffle{background:#0f9b8e}.c-exam{background:#c2410c}
 .acts{display:flex;gap:10px}
 .act{flex:1;border:1px dashed #c8d4e0;background:#fbfcfe;border-radius:14px;padding:13px 12px;
  cursor:pointer;font-family:inherit;text-align:left;transition:.15s;color:#41566b}
@@ -172,6 +172,15 @@ function renderHome(){
     '<div class="bar"><i style="width:'+pct+'%"></i></div>'+
   '</div>'+
   '<div class="page" style="padding-top:0"><div class="menu">'+
+    '<h2>模拟考试</h2>'+
+    (function(){
+      var pend = lsGet('c1q.exam', null);
+      if(pend && pend.end - Date.now() > 0){
+        return item('c-exam','⏱','继续模拟考试','剩余 '+fmtLeft(pend.end-Date.now())+' · 点此回到考场','resumeExam()');
+      }
+      return '';
+    })()+
+    item('c-exam','考','模拟考试','随机抽 100 题 · '+EXAM_MINUTES+' 分钟 · 交卷后统一给分','startExam()')+
     '<h2>开始练习'+(resumeTip?'　·　'+resumeTip:'')+'</h2>'+
     item('c-all','▶','顺序练习','全部 '+total+' 题，按题库顺序','start(\'all\')')+
     item('c-shuffle','乱','乱序练习','全部 '+total+' 题 · 每次随机打乱','start(\'shuffle\')')+
@@ -188,6 +197,7 @@ function renderHome(){
     '</div>'+
   '</div>'+
   '<p class="tips">用法：选中选项 → 点「确定」→ 立即显示答案与对错；答错的题自动进入错题本，答对后自动移出。进度保存在本机。</p>'+
+  '<p style="text-align:center;font-size:11px;color:#c7d0da;margin:8px 0 0">版本 v4 · 含模拟考试 / 乱序练习 / 重做</p>'+
   '</div>';
 }
 
@@ -223,6 +233,281 @@ function item(cls,ico,nm,ds,fn){
     '<div class="ico '+cls+'">'+ico+'</div>'+
     '<div><div class="nm">'+nm+'</div><div class="ds">'+ds+'</div></div>'+
     '<div class="go">›</div></div>';
+}
+
+/* ================= 模拟考试 ================= */
+var BY_ID = {}; (function(){ for(var i=0;i<DATA.length;i++){ BY_ID[DATA[i].id] = DATA[i]; } })();
+var CASE_MAP = {}; (function(){
+  for(var i=0;i<DATA.length;i++){ var q=DATA[i]; if(q.case){ (CASE_MAP[q.case.no] = CASE_MAP[q.case.no] || []).push(q); } }
+})();
+var EXAM_MINUTES = 90;
+var EX = null, exTimer = null;
+
+function pad2(n){ return n<10 ? ('0'+n) : (''+n); }
+function fmtLeft(ms){
+  if(ms < 0) ms = 0;
+  var s = Math.floor(ms/1000), h = Math.floor(s/3600), m = Math.floor((s%3600)/60), ss = s%60;
+  return (h>0 ? (pad2(h)+':') : '') + pad2(m) + ':' + pad2(ss);
+}
+function selText(q, sel){
+  if(!sel || !sel.length) return '未答';
+  if(q.type==='判断题') return sel[0]==='A' ? '对' : '错';
+  return sel.slice().sort().join('');
+}
+function isRightAns(q, sel){
+  if(!sel || !sel.length) return false;
+  var mine = sel.slice().sort().join('');
+  var right = answerKeys(q).slice().sort().join('');
+  return mine === right;
+}
+
+function buildExamPaper(){
+  var singles = DATA.filter(function(q){ return q.type==='单选题'; });
+  var judges  = DATA.filter(function(q){ return q.type==='判断题'; });
+  var multis  = DATA.filter(function(q){ return q.type==='多选题'; });
+  var caseNos = shuffleArr(Object.keys(CASE_MAP)).slice(0,6);
+  var items = [];
+  shuffleArr(singles).slice(0,28).forEach(function(q){ items.push({kind:'q', q:q}); });
+  shuffleArr(judges).slice(0,24).forEach(function(q){ items.push({kind:'q', q:q}); });
+  shuffleArr(multis).slice(0,24).forEach(function(q){ items.push({kind:'q', q:q}); });
+  caseNos.sort(function(a,b){ return a-b; }).forEach(function(no){
+    var qs = CASE_MAP[no];
+    items.push({kind:'case', no:no, stem:qs[0].case.stem, qs:qs});
+  });
+  return items;
+}
+
+function startExam(){
+  var pend = lsGet('c1q.exam', null);
+  if(pend && pend.end - Date.now() > 0){
+    if(!confirm('还有一场没交卷的模拟考试（剩余 '+fmtLeft(pend.end-Date.now())+'）。\n开始新的考试会放弃那一场，确定吗？')) return;
+  } else if(EX && !EX.submitted){
+    if(!confirm('已经开始一场模拟考试，重新开始会放弃当前作答，确定吗？')) return;
+  }
+  var items = buildExamPaper();
+  EX = {items:items, ans:{}, idx:0, end: Date.now() + EXAM_MINUTES*60*1000, submitted:false};
+  saveExam();
+  renderExam();
+  startExTimer();
+  toast('已生成试卷：100 题 / '+EXAM_MINUTES+' 分钟');
+}
+
+function saveExam(){
+  if(!EX || EX.submitted){ lsSet('c1q.exam', null); return; }
+  lsSet('c1q.exam', {
+    items: EX.items.map(function(it){ return it.kind==='q' ? {k:'q', id:it.q.id} : {k:'c', no:it.no}; }),
+    ans: EX.ans, end: EX.end, idx: EX.idx
+  });
+}
+
+function loadExam(){
+  var d = lsGet('c1q.exam', null);
+  if(!d || !d.items || !d.items.length) return null;
+  var items = [];
+  for(var i=0;i<d.items.length;i++){
+    var it = d.items[i];
+    if(it.k === 'q'){
+      var q = BY_ID[it.id]; if(!q) return null;
+      items.push({kind:'q', q:q});
+    } else {
+      var qs = CASE_MAP[it.no]; if(!qs) return null;
+      items.push({kind:'case', no:it.no, stem:qs[0].case.stem, qs:qs});
+    }
+  }
+  return {items:items, ans:d.ans||{}, end:d.end, idx:d.idx||0, submitted:false};
+}
+
+function resumeExam(){
+  var ex = loadExam();
+  if(!ex){ toast('没有未完成的考试'); return; }
+  EX = ex;
+  if(EX.end - Date.now() <= 0){ examSubmit(true); return; }
+  renderExam();
+  startExTimer();
+}
+
+function startExTimer(){
+  if(exTimer){ clearInterval(exTimer); exTimer = null; }
+  exTimer = setInterval(function(){
+    if(!EX || EX.submitted){ clearInterval(exTimer); exTimer = null; return; }
+    var left = EX.end - Date.now();
+    var el = $('hsub');
+    if(el) el.textContent = (EX.idx+1) + '/' + EX.items.length + ' · ⏱ ' + fmtLeft(left);
+    if(left <= 0){ clearInterval(exTimer); exTimer = null; examSubmit(true); }
+  }, 1000);
+}
+
+function exOptBlock(q, sel){
+  var h = '<div class="opts">';
+  for(var i=0;i<q.opts.length;i++){
+    var k = q.opts[i][0], t = q.opts[i][1];
+    var on = sel.indexOf(k) >= 0;
+    h += '<div class="opt'+(on?' sel':'')+'" data-q="'+q.id+'" data-k="'+k+'" onclick="examPick(\''+q.id+'\',\''+k+'\')">' +
+         '<div class="k">'+k+'</div><div class="t">'+esc(t)+'</div></div>';
+  }
+  return h + '</div>';
+}
+
+function renderExam(){
+  var it = EX.items[EX.idx];
+  var left = EX.end - Date.now();
+  $('back').classList.remove('hide');
+  $('htitle').textContent = '模拟考试';
+  $('hsub').textContent = (EX.idx+1) + '/' + EX.items.length + ' · ⏱ ' + fmtLeft(left);
+  var html = '<div class="page">';
+  if(it.kind === 'q'){
+    var q = it.q;
+    html += '<div class="qhead"><span class="tag '+(TYPE_CLASS[q.type]||'c-single')+'">'+q.type+'</span>' +
+            '<span class="qno">第 '+(EX.idx+1)+' 题 · 原题号 '+q.no+'</span></div>';
+    html += '<div class="stem">'+esc(q.stem)+'</div>';
+    html += exOptBlock(q, EX.ans[q.id] || []);
+  } else {
+    html += '<div class="qhead"><span class="tag c-case">案例题</span>' +
+            '<span class="qno">第 '+(EX.idx+1)+' 题 · 案例 '+it.no+' · 共 '+it.qs.length+' 小问</span></div>';
+    html += '<div class="case-bg" style="padding:12px 13px"><b>【背景】</b>'+esc(it.stem)+'</div>';
+    for(var i=0;i<it.qs.length;i++){
+      var q2 = it.qs[i];
+      html += '<div style="margin-top:16px">' +
+              '<div class="qhead" style="margin-bottom:8px"><span class="tag '+(TYPE_CLASS[q2.type]||'c-case')+'">'+q2.type+'</span>' +
+              '<span class="qno">小问 '+(i+1)+'/'+it.qs.length+'</span></div>' +
+              '<div class="stem" style="font-size:16.5px">'+esc(q2.stem)+'</div>' +
+              exOptBlock(q2, EX.ans[q2.id] || []) + '</div>';
+    }
+  }
+  html += '</div>';
+  $('app').innerHTML = html;
+  renderExamFooter();
+}
+
+function examPick(qid, k){
+  if(!EX || EX.submitted) return;
+  var q = BY_ID[qid]; if(!q) return;
+  var cur = (EX.ans[qid] || []).slice();
+  if(q.type === '多选题'){
+    var i = cur.indexOf(k);
+    if(i >= 0) cur.splice(i,1); else cur.push(k);
+  } else {
+    cur = [k];
+  }
+  EX.ans[qid] = cur;
+  saveExam();
+  var els = document.querySelectorAll('.opt[data-q="'+qid+'"]');
+  for(var j=0;j<els.length;j++){
+    els[j].classList.toggle('sel', cur.indexOf(els[j].dataset.k) >= 0);
+  }
+  renderExamFooter();
+}
+
+function answeredInExam(){
+  var n = 0;
+  for(var i=0;i<EX.items.length;i++){
+    var it = EX.items[i];
+    if(it.kind === 'q'){ if((EX.ans[it.q.id]||[]).length) n++; }
+    else { for(var j=0;j<it.qs.length;j++){ if((EX.ans[it.qs[j].id]||[]).length) n++; } }
+  }
+  return n;
+}
+
+function renderExamFooter(){
+  var el = $('footerInner');
+  $('footer').classList.remove('hide');
+  var isLast = EX.idx >= EX.items.length-1;
+  el.innerHTML =
+    '<button class="btn ghost" onclick="examNav(-1)" '+(EX.idx>0?'':'disabled')+'>‹ 上一题</button>' +
+    '<button class="btn primary" style="background:#c0392b;box-shadow:0 6px 16px rgba(192,57,43,.3)" onclick="examSubmit(false)">交 卷</button>' +
+    '<button class="btn ghost" onclick="'+(isLast?'examSubmit(false)':'examNav(1)')+'">'+(isLast?'交卷 ›':'下一题 ›')+'</button>';
+}
+
+function examNav(d){
+  if(!EX || EX.submitted) return;
+  var n = EX.idx + d;
+  if(n < 0 || n >= EX.items.length) return;
+  EX.idx = n; saveExam(); renderExam();
+}
+
+function examSubmit(auto){
+  if(!EX || EX.submitted) return;
+  if(!auto){
+    var ans = answeredInExam(), totalQ = 100;
+    var msg = '确定交卷？\n已作答 '+ans+'/'+totalQ+' 题';
+    if(ans < totalQ) msg += '，未作答的按 0 分计。';
+    if(!confirm(msg)) return;
+  }
+  EX.submitted = true;
+  lsSet('c1q.exam', null);
+  if(exTimer){ clearInterval(exTimer); exTimer = null; }
+  renderExamResult();
+}
+
+function examStats(){
+  var st = {'单选题':{r:0,t:28}, '判断题':{r:0,t:24}, '多选题':{r:0,t:24}, '案例题':{r:0,t:24}};
+  var score = 0, wrongs = [];
+  for(var i=0;i<EX.items.length;i++){
+    var it = EX.items[i];
+    if(it.kind === 'q'){
+      var ok = isRightAns(it.q, EX.ans[it.q.id]);
+      if(ok){ score += 1; st[it.q.type].r += 1; }
+      else { wrongs.push({label:(i+1)+'. ['+it.q.type+']', q:it.q, sel:EX.ans[it.q.id]}); }
+    } else {
+      for(var j=0;j<it.qs.length;j++){
+        var q2 = it.qs[j];
+        if(isRightAns(q2, EX.ans[q2.id])){ score += 1; st['案例题'].r += 1; }
+        else { wrongs.push({label:(i+1)+'.'+(j+1)+' [案例]', q:q2, sel:EX.ans[q2.id]}); }
+      }
+    }
+  }
+  return {score:score, st:st, wrongs:wrongs};
+}
+
+function renderExamResult(){
+  var r = examStats();
+  var pass = r.score >= 60;
+  $('back').classList.remove('hide');
+  $('footer').classList.add('hide');
+  $('htitle').textContent = '考试结果';
+  $('hsub').textContent = '';
+  var html = '<div class="page">';
+  html += '<div style="text-align:center;padding:18px 0 10px">' +
+          '<div style="font-size:13px;color:#8b9aab">得分</div>' +
+          '<div style="font-size:56px;font-weight:800;line-height:1.1;color:'+(pass?'#1e8e5a':'#c0392b')+'">'+r.score+'<span style="font-size:20px;color:#8b9aab;font-weight:600">/100</span></div>' +
+          '<div style="margin-top:6px"><span class="tag" style="background:'+(pass?'#1e8e5a':'#c0392b')+';font-size:13px;padding:4px 14px">'+(pass?'及格':'不及格')+'</span></div>' +
+          '</div>';
+  html += '<div style="background:#f7f9fc;border:1px solid #e3e9f0;border-radius:14px;padding:6px 14px;margin:10px 0">';
+  ['单选题','判断题','多选题','案例题'].forEach(function(k){
+    var s = r.st[k];
+    var pct = s.t ? Math.round(s.r/s.t*100) : 0;
+    html += '<div style="display:flex;align-items:center;gap:10px;padding:9px 0;border-bottom:1px solid #eef2f7">' +
+            '<div style="width:64px;font-size:14px;color:#41566b">'+k+'</div>' +
+            '<div style="flex:1;height:8px;background:#e9eef5;border-radius:6px;overflow:hidden"><i style="display:block;height:100%;width:'+pct+'%;background:#2f7fe0;border-radius:6px"></i></div>' +
+            '<div style="width:70px;text-align:right;font-size:13.5px;color:#41566b;font-variant-numeric:tabular-nums">'+s.r+'/'+s.t+'</div></div>';
+  });
+  html += '</div>';
+  html += '<div style="display:flex;gap:10px;margin:14px 0 18px">' +
+          '<button class="btn ghost" style="flex:1;padding:13px 8px" onclick="goHome()">返回首页</button>' +
+          '<button class="btn primary" style="flex:1;padding:13px 8px" onclick="startExam()">再考一次</button></div>';
+  if(r.wrongs.length){
+    html += '<h2 style="font-size:13px;color:#7c8b9b;letter-spacing:1px;margin:18px 0 10px">错题解析（'+r.wrongs.length+'）</h2>';
+    for(var i=0;i<r.wrongs.length;i++){
+      var w = r.wrongs[i];
+      html += '<div style="border:1px solid #eceff4;border-radius:12px;padding:12px 13px;margin-bottom:10px">' +
+              '<div style="font-size:12px;color:#8b9aab;margin-bottom:6px">'+w.label+' · 原题号 '+w.q.no+'</div>' +
+              '<div style="font-size:15px;font-weight:600;line-height:1.6">'+esc(w.q.stem)+'</div>';
+      for(var k=0;k<w.q.opts.length;k++){
+        var key = w.q.opts[k][0], txt = w.q.opts[k][1];
+        var isOk = answerKeys(w.q).indexOf(key) >= 0;
+        var isMine = (w.sel||[]).indexOf(key) >= 0;
+        html += '<div style="font-size:14px;line-height:1.65;margin-top:3px;color:'+(isOk?'#1e8e5a':(isMine?'#c0392b':'#5b6b7c'))+';font-weight:'+((isOk||isMine)?600:400)+'">' +
+                key+'. '+esc(txt)+(isOk?' ✓':'')+'</div>';
+      }
+      html += '<div style="margin-top:8px;font-size:13.5px;color:#41566b">你的答案：<b style="color:#c0392b">'+selText(w.q, w.sel)+'</b>' +
+              '　　正确答案：<b style="color:#1e8e5a">'+w.q.ans+'</b></div></div>';
+    }
+  } else {
+    html += '<div class="empty"><div class="big">🏆</div>全对，满分！</div>';
+  }
+  html += '</div>';
+  $('app').innerHTML = html;
+  window.scrollTo(0,0);
 }
 
 function start(mode){
@@ -371,9 +656,19 @@ function finish(){
     '</div></div></div>';
 }
 
-function goHome(){ $('footer').classList.add('hide'); renderHome(); }
+function goHome(){
+  if(exTimer){ clearInterval(exTimer); exTimer = null; }
+  $('footer').classList.add('hide');
+  renderHome();
+}
 
 document.addEventListener('keydown', function(e){
+  if(EX && !EX.submitted){
+    if(e.key==='ArrowLeft') examNav(-1);
+    else if(e.key==='ArrowRight') examNav(1);
+    return;
+  }
+  if(!S.list || !S.list.length) return;
   if(e.key==='ArrowLeft') prev();
   else if(S.revealed && (e.key==='ArrowRight'||e.key==='Enter')) next();
   else if(!S.revealed && e.key==='Enter') submit();
